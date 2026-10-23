@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatTime } from '../../lib/time.js';
+import useGuidePan from './useGuidePan.js';
 import { GUIDE_ROW_HEIGHT, GUIDE_HEADER_HEIGHT, GUIDE_HOUR_WIDTH, GUIDE_CANVAS_HOURS, guideCanvasPosition, guideViewport } from '../../lib/guideWindow.js';
 
 const timelineWidth = GUIDE_CANVAS_HOURS * GUIDE_HOUR_WIDTH;
@@ -8,6 +9,7 @@ const dayLabel = new Intl.DateTimeFormat([], { weekday: 'short', month: 'short',
 
 export default function GuideGrid({ channels, programs, selectedChannelId, selectedProgramIds, onChannelSelect, onProgramToggle, onProgramInspect, onViewportChange, jumpRequest, loading, error, onRetry }) {
   const scroller = useRef(null);
+  const pan = useGuidePan(scroller);
   const frame = useRef(null);
   const [position, setPosition] = useState(initial);
   const startRef = useRef(position.start);
@@ -69,7 +71,7 @@ export default function GuideGrid({ channels, programs, selectedChannelId, selec
   const x = time => (time - position.start) * GUIDE_HOUR_WIDTH / 3600;
   const nowLeft = x(currentTs);
   return <section className="workspace virtualGuide" aria-label="Programme guide" aria-busy={loading}>
-    <div className="guideScroller" ref={scroller} tabIndex={0} aria-label="Scroll channels vertically and programme times horizontally"
+    <div className={`guideScroller${pan.dragging ? ' isPanning' : ''}`} ref={scroller} tabIndex={0} aria-label="Programme guide: drag to scroll in any direction, or use arrow keys" title="Click and drag to move through channels and time" {...pan.handlers}
       onScroll={() => { if (!frame.current) frame.current = requestAnimationFrame(() => { frame.current = null; readViewport(); }); }}>
       <div className="guideHeader" style={{ width: view.channelWidth + timelineWidth, height: GUIDE_HEADER_HEIGHT }}>
         <div className="channelHeader"><span>Channels<small>{dayLabel.format(new Date(range.start * 1000))}</small></span>

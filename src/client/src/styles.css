@@ -4030,6 +4030,8 @@ h2 {
 .guideCommandBar input[type="search"] { height: 46px; padding-inline: 16px; font-size: 14px; }
 .virtualGuide { position: relative; }
 .virtualGuide .guideScroller { --guide-channel-width: 255px; overscroll-behavior: contain; overflow-anchor: none; }
+.virtualGuide .guideScroller, .virtualGuide .event, .virtualGuide .channelCell { cursor: grab; user-select: none; }
+.virtualGuide .guideScroller.isPanning, .virtualGuide .guideScroller.isPanning * { cursor: grabbing; }
 .virtualGuide .guideHeader, .virtualGuide .guideRow { grid-template-columns: var(--guide-channel-width) 1fr; }
 .virtualGuide .channelHeader, .virtualGuide .channelCell { width: var(--guide-channel-width); }
 .virtualGuide .guideHeader { z-index: 6; }

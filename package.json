@@ -13,6 +13,7 @@
     "start": "node src/server/index.js",
     "check": "npm run build",
     "check:share-composer": "node scripts/check-share-composer.mjs",
+    "check:guide-navigation": "node scripts/check-guide-navigation.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

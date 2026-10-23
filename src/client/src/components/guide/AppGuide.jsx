@@ -74,9 +74,10 @@ function AppGuide() {
         const response = await api(`/api/search?q=${encodeURIComponent(needle)}`, { signal: controller.signal });
         if (!response.ok) return;
         const payload = await response.json();
+        if (controller.signal.aborted) return;
         setSearchResults(payload.results);
       } catch (error) {
-        if (error.name !== "AbortError") setSearchResults([]);
+        if (!controller.signal.aborted) setSearchResults([]);
       }
     }, 200);
     return () => {
@@ -88,12 +89,11 @@ function AppGuide() {
   const visibleChannels = useMemo(() => {
     const needle = search.trim().toLowerCase();
     if (!needle) return channels;
-    const matchingProgramChannels = new Set([
-      ...programs.filter(program => `${program.title} ${program.description || ""}`.toLowerCase().includes(needle)).map(program => program.channel_id),
-      ...searchResults.map(program => program.channel_id),
-    ]);
+    // Viewport programme loads must not change the channel filter: that creates
+    // a feedback loop as filtering itself changes which programmes are loaded.
+    const matchingProgramChannels = new Set(searchResults.map(program => program.channel_id));
     return channels.filter(channel => `${channel.name} ${channel.group_name || ""}`.toLowerCase().includes(needle) || matchingProgramChannels.has(channel.id));
-  }, [channels, programs, search, searchResults]);
+  }, [channels, search, searchResults]);
 
   function toggleProgram(program) {
     setSelection(current => {

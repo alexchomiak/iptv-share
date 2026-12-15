@@ -16,6 +16,7 @@ import { addPlatformMediaSource } from "./platformSources.js";
 import { publicStreamUrls, registerSignedViewer } from "./publicPlayback.js";
 import { findActiveShareProgram as selectActiveShareProgram } from "./sharePrograms.js";
 import { staticHlsSegmentIsStreamable } from "./staticHlsAccess.js";
+import { shareCreationRouter } from "./shareCreation.js";
 import { discordPreviewRouter } from "./discordPreview.js";
 import { shouldEndOpenSportsStream, streamCutoffWindow } from "./sportsStreamCutoff.js";
 import { hashPassword, randomToken, safeCompare, signedShareCookie, signStreamTarget, verifyPassword } from "./crypto.js";
@@ -1653,71 +1654,7 @@ app.get("/api/stream/:channelId", requireAuth, async (req, res) => {
   await proxyStream(req, res, channel.stream_url, `admin-${req.params.channelId}`);
 });
 
-app.post("/api/shares", requireAuth, (req, res) => {
-  let {
-    slug = "",
-    title = "",
-    mode = "range",
-    programIds = [],
-    channelId = 0,
-    startsAt = 0,
-    endsAt = 0,
-    password = "",
-    maxViewers = null,
-  } = req.body || {};
-
-  slug = cleanSlug(slug);
-  if (!slug) slug = crypto.randomUUID();
-  title = String(title).trim() || null;
-  password = String(password).trim();
-  const passwordHash = password ? hashPassword(password) : null;
-  const viewerLimit = Number(maxViewers) > 0 ? Number(maxViewers) : null;
-
-  const tx = db.transaction(() => {
-    if (db.prepare("SELECT id FROM static_shares WHERE slug = ?").get(slug)) throw new Error("That link name is already used");
-    const ids = Array.isArray(programIds) ? programIds.map(Number).filter(Boolean) : [];
-    let selectedPrograms = [];
-    if (ids.length) {
-      const placeholders = ids.map(() => "?").join(",");
-      selectedPrograms = db.prepare(`SELECT * FROM epg_programs WHERE id IN (${placeholders}) ORDER BY start_at`).all(...ids);
-      if (!selectedPrograms.length) throw new Error("No programs selected");
-      const channels = new Set(selectedPrograms.map((program) => program.channel_id));
-      if (channels.size !== 1) throw new Error("Selected events must be on one channel");
-      channelId = selectedPrograms[0].channel_id;
-      startsAt = Math.min(...selectedPrograms.map((program) => program.start_at));
-      endsAt = Math.max(...selectedPrograms.map((program) => program.end_at));
-      mode = "programs";
-      title ||= selectedPrograms.slice(0, 3).map((program) => program.title).join(" + ");
-    }
-
-    if (!Number(channelId) || !Number(startsAt) || !Number(endsAt) || Number(endsAt) <= Number(startsAt)) {
-      throw new Error("Pick a channel and valid time range");
-    }
-
-    const result = db
-      .prepare(
-        `
-        INSERT INTO share_links(slug, title, channel_id, mode, starts_at, ends_at, password_hash, max_viewers, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-      )
-      .run(slug, title, Number(channelId), mode, Number(startsAt), Number(endsAt), passwordHash, viewerLimit, now());
-
-    const insertItem = db.prepare("INSERT INTO share_link_items(share_id, program_id, position) VALUES (?, ?, ?)");
-    selectedPrograms.forEach((program, index) => insertItem.run(result.lastInsertRowid, program.id, index));
-    cleanupShareArtifacts("temporary", result.lastInsertRowid, false);
-    return result.lastInsertRowid;
-  });
-
-  try {
-    tx();
-    const base = config.publicBaseUrl.replace(/\/$/, "");
-    res.json({ slug, url: base ? `${base}/s/${slug}` : `/s/${slug}` });
-  } catch (error) {
-    const status = String(error.message).includes("UNIQUE") ? 409 : 400;
-    res.status(status).json({ error: String(error.message).includes("UNIQUE") ? "That link name is already used" : error.message });
-  }
-});
+app.use("/api", shareCreationRouter({ db, requireAuth, now, publicBaseUrl: config.publicBaseUrl, cleanupShareArtifacts }));
 
 app.post("/api/static-shares", requireAuth, (req, res) => {
   let { slug = "", title = "", description = "", icon = "", backgroundImage = "", discordWebhookUrl = "", password = "", maxViewers = null, spoilerDelaySeconds = 0 } = req.body || {};

@@ -104,6 +104,33 @@ Copy the secret immediately: it is shown only once and only its SHA-256 hash and
 The panel lists key names, creation times, scope, and revocation status; **Revoke** disables a key immediately.
 Key creation, listing, and revocation require the existing admin login. Keys do not grant admin or playback access.
 
+### Creating share links with an API key
+
+Enable **Allow link creation** when generating a key, or use the same button beside an existing key.
+Existing keys remain preview-only until enabled. This adds the `shares:create` permission;
+disabling it or revoking the key takes effect immediately, without rotating the secret.
+Permission changes require admin login (`PATCH /api/admin/integration-keys/:id` with
+`{ "allowLinkCreation": true }` or `false`). Issuance also accepts this optional boolean.
+
+Send `POST /api/integrations/discord/shares` (or `POST /api/shares`) with
+`X-API-Key` and `Content-Type: application/json`. For a channel time window, use existing
+ShareTV channel IDs and Unix seconds:
+
+```json
+{ "channelId": 123, "startsAt": 1791890000, "endsAt": 1791893600, "title": "Sports" }
+```
+
+For programmes, send `{ "programIds": [123, 124] }` using existing EPG IDs from one channel.
+ShareTV derives the channel, title and time window from those programmes.
+Optional fields are `slug`, `title`, `password`, and `maxViewers`.
+Success returns `{ "slug": "…", "url": "https://your-sharetv/s/…" }` (a relative URL when
+`PUBLIC_BASE_URL` is unset), with no stream credentials. Invalid selections return 400;
+duplicate link names return 409. Missing, invalid, revoked or preview-only keys return 401.
+Keys cannot list, edit or delete shares, create static schedules, manage keys, or access admin streams.
+Created links follow the same password, expiry and viewer-limit rules as links created in the guide.
+
+### Preview metadata
+
 The bot calls `GET /api/integrations/discord/share/:slug/preview` with the key in `X-API-Key`.
 The response is exactly `{ "preview": { "channel_name": "…", "programme": null } }` when there is no currently airing programme.
 Otherwise `programme` contains `id`, `title`, `start_at`, `end_at` (Unix seconds), `icon_url` (or `null`), and `description` (a string or `null`).

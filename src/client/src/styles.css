@@ -320,6 +320,9 @@ h2 {
   gap: 10px;
 }
 
+.integrationKeyPermission { display: flex; align-items: center; gap: 8px; }
+.integrationKeyPermission input { min-height: 0; width: 16px; height: 16px; }
+
 .integrationKeySecret code {
   overflow-wrap: anywhere;
   user-select: all;

@@ -4,6 +4,13 @@ import express from "express";
 import { proxyProgrammeArtwork } from "./programmeArtwork.js";
 
 export const previewScope = "discord:share-preview:read";
+export const createShareScope = "shares:create";
+const keyScope = allow => allow ? `${previewScope} ${createShareScope}` : previewScope;
+
+export function setIntegrationKeyLinkCreation(db, id, allow) {
+  return db.prepare("UPDATE integration_api_keys SET scope = ? WHERE id = ? AND revoked_at IS NULL")
+    .run(keyScope(allow), id).changes > 0;
+}
 
 export function initIntegrationKeys(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS integration_api_keys (
@@ -21,11 +28,11 @@ function keyHash(secret) {
   return crypto.createHash("sha256").update(secret).digest();
 }
 
-export function issueIntegrationKey(db, name, userId, current) {
+export function issueIntegrationKey(db, name, userId, current, allowLinkCreation = false) {
   const secret = `stv_${crypto.randomBytes(32).toString("base64url")}`;
   const result = db.prepare(`INSERT INTO integration_api_keys
     (name, key_hash, scope, created_at, created_by) VALUES (?, ?, ?, ?, ?)`)
-    .run(name, keyHash(secret).toString("hex"), previewScope, current, userId);
+    .run(name, keyHash(secret).toString("hex"), keyScope(allowLinkCreation), current, userId);
   return { key: listIntegrationKeys(db).find((key) => key.id === Number(result.lastInsertRowid)), secret };
 }
 
@@ -39,13 +46,14 @@ export function revokeIntegrationKey(db, id, current) {
     .run(current, id).changes > 0;
 }
 
-export function authenticateIntegrationKey(db, secret) {
+export function authenticateIntegrationKey(db, secret, requiredScope = previewScope) {
   const supplied = keyHash(typeof secret === "string" ? secret : "");
   let valid = false;
   for (const key of db.prepare("SELECT key_hash, scope, revoked_at FROM integration_api_keys").all()) {
     const stored = Buffer.from(key.key_hash, "hex");
     const matches = stored.length === supplied.length && crypto.timingSafeEqual(stored, supplied);
-    if (matches && key.scope === previewScope && key.revoked_at === null) valid = true;
+    const scopes = key.scope.split(" ");
+    if (matches && scopes.every(scope => [previewScope, createShareScope].includes(scope)) && scopes.includes(requiredScope) && key.revoked_at === null) valid = true;
   }
   return Boolean(secret) && valid;
 }
@@ -130,7 +138,13 @@ export function discordPreviewRouter({ db, requireAuth, now, unlocked, activePro
   router.post("/admin/integration-keys", requireAuth, (req, res) => {
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
     if (!name || name.length > 100) return res.status(400).json({ error: "Name must contain 1–100 characters." });
-    res.status(201).json(issueIntegrationKey(db, name, req.user.id, now()));
+    if (req.body.allowLinkCreation !== undefined && typeof req.body.allowLinkCreation !== "boolean") return res.status(400).json({ error: "allowLinkCreation must be a boolean." });
+    res.status(201).json(issueIntegrationKey(db, name, req.user.id, now(), req.body.allowLinkCreation === true));
+  });
+  router.patch("/admin/integration-keys/:id", requireAuth, (req, res) => {
+    if (typeof req.body?.allowLinkCreation !== "boolean") return res.status(400).json({ error: "allowLinkCreation must be a boolean." });
+    if (!/^\d+$/.test(req.params.id) || !setIntegrationKeyLinkCreation(db, Number(req.params.id), req.body.allowLinkCreation)) return res.status(404).json({ error: "not found" });
+    res.json({ key: listIntegrationKeys(db).find(key => key.id === Number(req.params.id)) });
   });
   router.delete("/admin/integration-keys/:id", requireAuth, (req, res) => {
     if (!/^\d+$/.test(req.params.id) || !revokeIntegrationKey(db, Number(req.params.id), now())) return res.status(404).json({ error: "not found" });

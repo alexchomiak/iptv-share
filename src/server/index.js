@@ -11,6 +11,7 @@ import { db, initDb } from "./db.js";
 import { refreshSources } from "./importers.js";
 import { cleanExpiredEspnSnapshots } from "./snapshotCleanup.js";
 import { generatedNflMappings, generatedNflXmltv } from "./nflEpg.js";
+import { searchEpg } from "./epgSearch.js";
 import { loadGuidePrograms } from "./guidePrograms.js";
 import { addPlatformMediaSource } from "./platformSources.js";
 import { publicStreamUrls, registerSignedViewer } from "./publicPlayback.js";
@@ -1514,27 +1515,7 @@ app.get("/api/program-image/:id", requireAuth, async (req, res) => {
 });
 
 app.get("/api/search", requireAuth, (req, res) => {
-  const q = String(req.query.q || "").trim();
-  if (q.length < 2) {
-    res.json({ results: [] });
-    return;
-  }
-  const needle = `%${q.replace(/[%_]/g, "\\$&")}%`;
-  const results = db
-    .prepare(
-      `
-      SELECT epg_programs.*, channels.name AS channel_name, channels.logo AS channel_logo
-      FROM epg_programs
-      LEFT JOIN channels ON channels.id = epg_programs.channel_id
-      WHERE epg_programs.title LIKE ? ESCAPE '\\'
-        OR epg_programs.subtitle LIKE ? ESCAPE '\\'
-        OR epg_programs.description LIKE ? ESCAPE '\\'
-        OR channels.name LIKE ? ESCAPE '\\'
-      ORDER BY epg_programs.start_at
-      LIMIT 40
-    `,
-    )
-    .all(needle, needle, needle, needle)
+  const results = searchEpg(db, req.query.q)
     .map((program) => ({
       ...program,
       channel_logo: program.channel_logo ? `/api/channel-logo/${program.channel_id}` : null,

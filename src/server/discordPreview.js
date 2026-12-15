@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { isIP } from "node:net";
 import express from "express";
 import { proxyProgrammeArtwork } from "./programmeArtwork.js";
+import { searchEpg } from "./epgSearch.js";
 
 export const previewScope = "discord:share-preview:read";
 export const createShareScope = "shares:create";
@@ -149,6 +150,17 @@ export function discordPreviewRouter({ db, requireAuth, now, unlocked, activePro
   router.delete("/admin/integration-keys/:id", requireAuth, (req, res) => {
     if (!/^\d+$/.test(req.params.id) || !revokeIntegrationKey(db, Number(req.params.id), now())) return res.status(404).json({ error: "not found" });
     res.status(204).end();
+  });
+  router.get("/integrations/discord/catalog", (req, res) => {
+    if (!authenticateIntegrationKey(db, req.get("X-API-Key"))) return res.status(401).json({ error: "unauthorized" });
+    const results = searchEpg(db, req.query.q, { current: now() }).map(program => ({
+      title: program.title,
+      programmeId: String(program.id),
+      channelId: String(program.channel_id),
+      startAt: new Date(program.start_at * 1000).toISOString(),
+      endAt: new Date(program.end_at * 1000).toISOString(),
+    }));
+    res.json({ results });
   });
   router.get("/integrations/discord/share/:slug/preview", async (req, res, next) => {
     if (!authenticateIntegrationKey(db, req.get("X-API-Key"))) return res.status(401).json({ error: "unauthorized" });

@@ -129,6 +129,32 @@ duplicate link names return 409. Missing, invalid, revoked or preview-only keys 
 Keys cannot list, edit or delete shares, create static schedules, manage keys, or access admin streams.
 Created links follow the same password, expiry and viewer-limit rules as links created in the guide.
 
+### Searching the programme catalog
+
+`GET /api/integrations/discord/catalog?q=football` accepts `X-API-Key` with the existing
+`discord:share-preview:read` permission; link creation permission is not required.
+It reuses EPG title, subtitle, description and channel-name search and returns up to 40
+live or upcoming programmes, ordered by start time. Programmes without a mapped ShareTV
+channel are excluded. Queries shorter than two characters return an empty result list.
+
+```json
+{
+  "results": [{
+    "title": "Football",
+    "programmeId": "123",
+    "channelId": "7",
+    "startAt": "2026-12-14T20:00:00.000Z",
+    "endAt": "2026-12-14T23:00:00.000Z"
+  }]
+}
+```
+
+Both IDs are strings; timestamps are ISO 8601 UTC values. `programmeId` is the actual EPG
+row ID, which can be converted to a number for `programIds` in the create-link request.
+Results do not require an existing share. Search never creates links and returns no
+upstream URLs or credentials. The optional `source` field is omitted.
+Missing, invalid, revoked or incorrectly scoped keys return 401.
+
 ### Preview metadata
 
 The bot calls `GET /api/integrations/discord/share/:slug/preview` with the key in `X-API-Key`.

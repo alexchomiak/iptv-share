@@ -62,7 +62,6 @@ function ShareChat({
   admin = false,
   onKickViewer,
   onUnkickViewer,
-  sportsEventId,
 }) {
   const [username, setUsername] = useState(() => localStorage.getItem(usernameKey) || "");
   const [draftName, setDraftName] = useState(() => localStorage.getItem(usernameKey) || "");
@@ -89,7 +88,7 @@ function ShareChat({
 
     socket.addEventListener("open", () => {
       const token = localStorage.getItem(tokenKey) || "";
-      socket.send(JSON.stringify({ type: "hello", username, token, sportsEventId }));
+      socket.send(JSON.stringify({ type: "hello", username, token }));
       setStatus("");
     });
     socket.addEventListener("message", (event) => {
@@ -134,18 +133,18 @@ function ShareChat({
       socket.close();
       socketRef.current = null;
     };
-  }, [admin, locked, onPresence, onSlotStatus, onSportsUpdate, onViewerToken, reconnectAttempt, slug, sportsEventId, tokenKey, username]);
+  }, [admin, locked, onPresence, onSlotStatus, onSportsUpdate, onViewerToken, reconnectAttempt, slug, tokenKey, username]);
 
   useEffect(() => {
     if (!username || socketRef.current?.readyState !== WebSocket.OPEN) return;
     if (admin) return;
-    socketRef.current.send(JSON.stringify({ type: "streamState", active: Boolean(streamActive), sportsEventId }));
-  }, [admin, sportsEventId, streamActive, username]);
+    socketRef.current.send(JSON.stringify({ type: "streamState", active: Boolean(streamActive) }));
+  }, [admin, streamActive, username]);
 
   useEffect(() => {
     if (!username || !admin || socketRef.current?.readyState !== WebSocket.OPEN) return;
-    socketRef.current.send(JSON.stringify({ type: "streamState", active: Boolean(streamActive), sportsEventId }));
-  }, [admin, sportsEventId, streamActive, username]);
+    socketRef.current.send(JSON.stringify({ type: "streamState", active: Boolean(streamActive) }));
+  }, [admin, streamActive, username]);
 
   useEffect(() => {
     const element = messagesRef.current;
@@ -176,48 +175,48 @@ function ShareChat({
   return (
     <section className="shareChat">
       {(!locked || admin) && !username && (
-        <div className="viewerNameOverlay">
-          <form className="viewerNameModal" onSubmit={saveName}>
-            <h2>Choose a chat name</h2>
-            <input value={draftName} onChange={(event) => setDraftName(event.target.value)} autoFocus maxLength={40} placeholder="Your name" />
-            <button type="submit" className="primary">Join</button>
+        <form className="viewerNameModal" onSubmit={saveName}>
+          <h2>Join to watch or chat</h2>
+          <label>Display name<input value={draftName} onChange={(event) => setDraftName(event.target.value)} maxLength={40} placeholder="Your name" required /></label>
+          <button type="submit" className="primary">Join</button>
+        </form>
+      )}
+      {username && (
+        <div className="chatPanel">
+          <div className="chatHeader">
+            <div>
+              <h2>Chat</h2>
+              <p>{viewers.filter((viewer) => viewer.streaming).length} streaming · {viewers.length} in room</p>
+            </div>
+            <button type="button" className="iconButton" aria-label="Show viewers" onClick={() => setShowViewers((value) => !value)}>i</button>
+            {showViewers && (
+              <div className="viewerPopover">
+                <strong>Viewers</strong>
+                <ViewerSection title="Online Users" viewers={onlineViewers} admin={admin} defaultOpen onKickViewer={onKickViewer} onUnkickViewer={onUnkickViewer} />
+                <ViewerSection title="Offline Users" viewers={offlineViewers} admin={admin} onKickViewer={onKickViewer} onUnkickViewer={onUnkickViewer} />
+                <ViewerSection title="Kicked Users" viewers={kickedViewers} admin={admin} onKickViewer={onKickViewer} onUnkickViewer={onUnkickViewer} />
+              </div>
+            )}
+          </div>
+          <div className="chatMessages" ref={messagesRef}>
+            {messages.length === 0 && <p>No messages yet.</p>}
+            {messages.map((item) => (
+              <div key={item.id} className="chatMessage">
+                <div className="chatMessageMeta">
+                  <strong style={{ color: usernameColor(item.username) }}>{item.username}</strong>
+                  <time>{formatChatTimestamp(item.created_at)}</time>
+                </div>
+                <span>{item.message}</span>
+              </div>
+            ))}
+          </div>
+          <form className="chatComposer" onSubmit={sendMessage}>
+            <input value={message} onChange={(event) => setMessage(event.target.value)} disabled={!username || (locked && !admin)} maxLength={500} placeholder="Message the room" />
+            <button type="submit" disabled={!username || (locked && !admin)}>Send</button>
           </form>
+          {status && <p className="chatStatus">{status}</p>}
         </div>
       )}
-      <div className="chatPanel">
-        <div className="chatHeader">
-          <div>
-            <h2>Chat</h2>
-            <p>{viewers.filter((viewer) => viewer.streaming).length} streaming · {viewers.length} in room</p>
-          </div>
-          <button type="button" className="iconButton" aria-label="Show viewers" onClick={() => setShowViewers((value) => !value)}>i</button>
-          {showViewers && (
-            <div className="viewerPopover">
-              <strong>Viewers</strong>
-              <ViewerSection title="Online Users" viewers={onlineViewers} admin={admin} defaultOpen onKickViewer={onKickViewer} onUnkickViewer={onUnkickViewer} />
-              <ViewerSection title="Offline Users" viewers={offlineViewers} admin={admin} onKickViewer={onKickViewer} onUnkickViewer={onUnkickViewer} />
-              <ViewerSection title="Kicked Users" viewers={kickedViewers} admin={admin} onKickViewer={onKickViewer} onUnkickViewer={onUnkickViewer} />
-            </div>
-          )}
-        </div>
-        <div className="chatMessages" ref={messagesRef}>
-          {messages.length === 0 && <p>No messages yet.</p>}
-          {messages.map((item) => (
-            <div key={item.id} className="chatMessage">
-              <div className="chatMessageMeta">
-                <strong style={{ color: usernameColor(item.username) }}>{item.username}</strong>
-                <time>{formatChatTimestamp(item.created_at)}</time>
-              </div>
-              <span>{item.message}</span>
-            </div>
-          ))}
-        </div>
-        <form className="chatComposer" onSubmit={sendMessage}>
-          <input value={message} onChange={(event) => setMessage(event.target.value)} disabled={!username || (locked && !admin)} maxLength={500} placeholder="Message the room" />
-          <button type="submit" disabled={!username || (locked && !admin)}>Send</button>
-        </form>
-        {status && <p className="chatStatus">{status}</p>}
-      </div>
     </section>
   );
 }

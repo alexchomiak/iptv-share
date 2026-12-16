@@ -1365,20 +1365,17 @@ function queueFastcastPatchBatch(feed, batch = {}) {
 }
 
 function connectFastcastFeed(feed) {
-  if (feed.ws && [WebSocket.CONNECTING, WebSocket.OPEN].includes(feed.ws.readyState)) return;
-  if (feed.reconnectTimer) {
-    clearTimeout(feed.reconnectTimer);
-    feed.reconnectTimer = null;
-  }
+  if (feed.status === "connecting" || feed.reconnectTimer || feed.ws) return;
   feed.status = "connecting";
   feed.lastError = "";
   discoverFastcastHost()
     .then((host) => {
+      if (!feed.watchers.size) return;
       const address = host.ip || host.host;
       const securePort = host.securePort || 9573;
       const token = host.token;
       if (!address || !token) throw new Error("Fastcast host discovery returned an incomplete response");
-      const ws = new WebSocket(`wss://${address}:${securePort}/FastcastService/pubsub/profiles/12000?TrafficManager-Token=${token}`);
+      const ws = new WebSocket(`wss://${address}:${securePort}/FastcastService/pubsub/profiles/12000?TrafficManager-Token=${token}`, { handshakeTimeout: 15000 });
       feed.ws = ws;
       ws.on("open", () => {
         feed.status = "open";

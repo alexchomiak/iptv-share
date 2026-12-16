@@ -56,7 +56,6 @@ let lastExpiredShareCleanupAt = 0;
 const viewerActiveSeconds = 45;
 const viewerHeartbeatSeconds = 30;
 const streamHeartbeatSeconds = 25;
-const sportsPushHeartbeatSeconds = 45;
 const offlineViewerVisibleSeconds = 3600;
 const kickedViewerVisibleSeconds = 86400;
 const sportsEventOverrunLookupSeconds = 18 * 60 * 60;
@@ -516,22 +515,6 @@ function activeStreamCount(kind, shareId) {
     .get(shareKindColumn(kind), shareId, now() - viewerActiveSeconds, now() - viewerActiveSeconds).total;
 }
 
-function actualStreamingCount(kind, shareId) {
-  return db
-    .prepare(
-      `
-      SELECT COUNT(*) AS total
-      FROM (
-        SELECT LOWER(username)
-        FROM share_viewers
-        WHERE share_kind = ? AND share_id = ? AND kicked_at IS NULL AND stream_last_seen_at >= ?
-        GROUP BY LOWER(username)
-      )
-    `,
-    )
-    .get(shareKindColumn(kind), shareId, now() - viewerActiveSeconds).total;
-}
-
 function waitingViewers(kind, shareId) {
   const rows = db
     .prepare(
@@ -905,211 +888,118 @@ function scheduleDelayedSportsFlush(kind, shareId, eventId) {
   delayedSportsTimers.set(key, timer);
 }
 
-function ensureStaticSportsLiveFeed(event, reason = "viewer") {
-  if (!event?.static_share_id || !event?.id || !event?.espn_event_id) return null;
-  const league = event.espn_league || "nfl";
+const sportsRefreshInFlight = new Map();
+let sportsTrackerTickRunning = false;
+
+function staticSportsTrackingWindow(event, current) {
+  return event?.espn_event_id && !event.espn_final_summary
+    && event.starts_at - config.streamGraceSeconds <= current
+    && event.starts_at >= current - sportsEventOverrunLookupSeconds;
+}
+
+function currentStaticSportsEvent(shareId) {
+  const current = now();
+  return candidateStaticEvents(shareId).reverse().find(event => {
+    if (!event.espn_event_id || event.starts_at > current) return false;
+    if (event.espn_final_summary) {
+      return current <= Number(event.espn_final_fetched_at || event.ends_at) + config.streamGraceSeconds;
+    }
+    if (!staticSportsTrackingWindow(event, current)) return false;
+    return current <= event.ends_at + config.streamGraceSeconds
+      || latestAvailableSportsPayload("static", shareId, event.id, 0)?.summary?.state === "in";
+  }) || null;
+}
+
+function recordTrackedSportsUpdate(event, result) {
+  if (String(result.summary?.id) !== String(event.espn_event_id) || (result.summary.competitors?.length || 0) < 2) return;
+  const linked = db.prepare("SELECT espn_event_id, espn_league, espn_final_summary FROM static_share_events WHERE id = ? AND static_share_id = ?")
+    .get(event.id, event.static_share_id);
+  if (!linked || linked.espn_final_summary || linked.espn_event_id !== event.espn_event_id || linked.espn_league !== event.espn_league) return;
+  const latest = newestEspnSnapshot(event);
+  if (latest && Number(result.fetchedAt) < latest.fetched_at) return;
+  storeFinalSportsSummary(event.id, result.summary, result.fetchedAt);
+  broadcastSportsUpdate("static", event.static_share_id, event.id, { ...result, summary: { ...result.summary, source: result.source || result.summary.source } });
+}
+
+function trackFastcast(event) {
+  const league = normalizeEspnSnapshotLeague(event.espn_league || "nfl");
   return watchEspnFastcastGame({
     league,
     eventId: event.espn_event_id,
-    watcherId: `static:${event.static_share_id}:event:${event.id}:${reason}`,
-    ttlSeconds: Math.max(120, espnFastcastRefreshSeconds(league) * 12),
-    onUpdate: (result) => {
-      storeFinalSportsSummary(event.id, result.summary, result.fetchedAt);
-      broadcastSportsUpdate("static", event.static_share_id, event.id, result);
-    },
+    watcherId: `static:${event.static_share_id}:event:${event.id}`,
+    ttlSeconds: 180,
+    onUpdate: result => recordTrackedSportsUpdate(event, result),
   });
 }
 
-let sportsTrackerTickRunning = false;
-const sportsWarmInFlight = new Set();
-const staticShareBackgroundWarmAt = new Map();
-const staticSportsEventWarmQueuedAt = new Map();
-
-function loadTrackableStaticSportsEvents() {
-  const current = now();
-  return db
-    .prepare(
-      `
-      SELECT static_share_events.*, static_shares.discord_webhook_url
-      FROM static_share_events
-      JOIN static_shares ON static_shares.id = static_share_events.static_share_id
-      WHERE static_share_events.espn_event_id IS NOT NULL
-        AND static_share_events.espn_final_summary IS NULL
-        AND static_share_events.starts_at - ? <= ?
-        AND static_share_events.starts_at >= ?
-      ORDER BY static_share_events.starts_at
-      LIMIT 50
-    `,
-    )
-    .all(config.streamGraceSeconds, current, current - sportsEventOverrunLookupSeconds);
+async function refreshTrackedEvent(event) {
+  if (!staticSportsTrackingWindow(event, now())) return null;
+  const league = normalizeEspnSnapshotLeague(event.espn_league || "nfl");
+  const feed = trackFastcast(event);
+  const refreshSeconds = espnSummaryRefreshSeconds(league);
+  const realtime = Boolean(feed?.summary && feed.status === "subscribed" && !feed.lastError
+    && now() - feed.fetchedAt < refreshSeconds);
+  if (realtime) return feed;
+  const latest = newestEspnSnapshot(event);
+  if (latest && now() - latest.fetched_at < refreshSeconds) return null;
+  const key = `${event.id}:${league}:${event.espn_event_id}`;
+  if (!sportsRefreshInFlight.has(key)) {
+    const work = getEspnGameSummary({ league, eventId: event.espn_event_id })
+      .then(result => recordTrackedSportsUpdate(event, result))
+      .catch(error => console.warn(`Sports tracker failed for event ${event.id}: ${error.message}`))
+      .finally(() => sportsRefreshInFlight.delete(key));
+    sportsRefreshInFlight.set(key, work);
+  }
+  await sportsRefreshInFlight.get(key);
+  return null;
 }
 
 async function runSportsTrackerTick() {
   if (sportsTrackerTickRunning) return;
   sportsTrackerTickRunning = true;
   try {
-    await Promise.all(loadTrackableStaticSportsEvents().map((event) => refreshTrackedEvent(event)));
+    const current = now();
+    const events = db.prepare(`
+      SELECT * FROM static_share_events
+      WHERE espn_event_id IS NOT NULL AND espn_final_summary IS NULL
+        AND starts_at BETWEEN ? AND ?
+      ORDER BY starts_at DESC
+    `).all(current - sportsEventOverrunLookupSeconds, current + config.streamGraceSeconds);
+    for (let index = 0; index < events.length; index += 8) {
+      await Promise.all(events.slice(index, index + 8).map(refreshTrackedEvent));
+    }
+  } catch (error) {
+    console.error(`Sports tracker tick failed: ${error.message}`);
   } finally {
     sportsTrackerTickRunning = false;
   }
-}
-
-async function refreshTrackedEvent(event) {
-  const fastcastFeed = ensureStaticSportsLiveFeed(event, "tracker");
-  if (fastcastIsReady(fastcastFeed)) return;
-  const league = normalizeEspnSnapshotLeague(event.espn_league || "mlb");
-  const fallbackSeconds = espnSummaryRefreshSeconds(league);
-  const latest = newestEspnSnapshot(event);
-  if (latest && now() - Number(latest.fetched_at || 0) < fallbackSeconds) return;
-  try {
-    const result = await getEspnGameSummary({ league, eventId: event.espn_event_id });
-    storeFinalSportsSummary(event.id, result.summary, result.fetchedAt);
-    const payload = delayedSportsPayload("static", event.static_share_id, event.id, sportsUpdatePayload("static", event.static_share_id, event.id, {
-      summary: result.summary,
-      fetchedAt: result.fetchedAt,
-      source: result.source || "summary",
-    }));
-    if (payload) sendSportsPayload("static", event.static_share_id, payload);
-  } catch (error) {
-    console.error(`Sports tracker failed for ${league}:${event.espn_event_id}: ${error.message}`);
-  }
-}
-
-async function warmStaticSportsSnapshot(event, reason = "warm") {
-  if (!event?.static_share_id || !event?.id || !event?.espn_event_id) return null;
-  const league = normalizeEspnSnapshotLeague(event.espn_league || "nfl");
-  const fastcastFeed = ensureStaticSportsLiveFeed(event, reason);
-  const latest = newestEspnSnapshot(event);
-  if (fastcastIsReady(fastcastFeed)) return latest;
-  const freshnessSeconds = Math.min(espnSummaryRefreshSeconds(league), Math.max(15, espnFastcastRefreshSeconds(league) * 3));
-  if (latest && now() - Number(latest.fetched_at || 0) < freshnessSeconds) return latest;
-  const key = `static:${event.static_share_id}:event:${event.id}`;
-  if (sportsWarmInFlight.has(key)) return latest;
-  sportsWarmInFlight.add(key);
-  try {
-    const result = await getEspnGameSummary({ league, eventId: event.espn_event_id });
-    storeFinalSportsSummary(event.id, result.summary, result.fetchedAt);
-    const payload = delayedSportsPayload("static", event.static_share_id, event.id, sportsUpdatePayload("static", event.static_share_id, event.id, {
-      summary: result.summary,
-      fetchedAt: result.fetchedAt,
-      source: result.source || result.summary?.source || "summary",
-    }));
-    if (payload) sendSportsPayload("static", event.static_share_id, payload);
-    return newestEspnSnapshot(event);
-  } catch (error) {
-    console.warn(`Sports warm-up failed for ${league}:${event.espn_event_id}: ${error.message}`);
-    return latest;
-  } finally {
-    sportsWarmInFlight.delete(key);
-  }
-}
-
-function queueStaticSportsSnapshotWarm(event, reason = "warm") {
-  if (!event?.static_share_id || !event?.id || !event?.espn_event_id) return;
-  const key = `static:${event.static_share_id}:event:${event.id}`;
-  const current = now();
-  const league = normalizeEspnSnapshotLeague(event.espn_league || "nfl");
-  const minQueueSeconds = Math.max(5, Math.min(30, espnFastcastRefreshSeconds(league)));
-  const lastQueuedAt = Number(staticSportsEventWarmQueuedAt.get(key) || 0);
-  if (lastQueuedAt && current - lastQueuedAt < minQueueSeconds) return;
-  staticSportsEventWarmQueuedAt.set(key, current);
-  setImmediate(() => {
-    warmStaticSportsSnapshot(event, reason)
-      .catch((error) => console.warn(`Sports snapshot warm failed for ${key}: ${error.message}`));
-  });
-}
-
-async function warmStaticShareSports(shareId, reason = "share-load") {
-  const events = candidateStaticEvents(shareId)
-    .filter((event) => event.espn_event_id && !event.espn_final_summary)
-    .slice(0, 3);
-  await Promise.all(events.map((event) => warmStaticSportsSnapshot(event, reason)));
-}
-
-function queueStaticShareBackgroundWarm(shareId, reason = "share-load") {
-  const key = Number(shareId);
-  const current = now();
-  const lastQueuedAt = Number(staticShareBackgroundWarmAt.get(key) || 0);
-  if (lastQueuedAt && current - lastQueuedAt < 30) return;
-  staticShareBackgroundWarmAt.set(key, current);
-  setImmediate(() => {
-    finalizeCompletedStaticSportsEvents(key)
-      .then(() => warmStaticShareSports(key, reason))
-      .catch((error) => console.warn(`Static share background warm failed for ${key}: ${error.message}`));
-  });
-}
-
-function ensureSportsPushForSocket(ws, eventId, reason = "viewer", options = {}) {
-  if (ws.shareKind !== "static" || !eventId) return;
-  const event = db
-    .prepare("SELECT * FROM static_share_events WHERE static_share_id = ? AND id = ?")
-    .get(ws.shareId, eventId);
-  if (!event?.espn_event_id) return;
-  const feed = ensureStaticSportsLiveFeed(event, reason);
-  if (options.sendSnapshot !== false && feed?.summary) {
-    const payload = delayedSportsPayload("static", ws.shareId, event.id, sportsUpdatePayload("static", ws.shareId, event.id, {
-      summary: feed.summary,
-      fetchedAt: feed.fetchedAt,
-      source: "fastcast",
-    }));
-    if (payload) sendJson(ws, payload);
-  }
-}
-
-function fastcastIsReady(feed) {
-  return Boolean(feed?.summary);
 }
 
 function sportsPollAfterSeconds(refreshSeconds) {
   return Math.max(30, Number(refreshSeconds || 60));
 }
 
-function sportsSummaryResponse(kind, shareId, eventId, result, options = {}) {
-  const payload = delayedSportsPayload(kind, shareId, eventId, sportsUpdatePayload(kind, shareId, eventId, result));
-  const delaySeconds = sportsSpoilerDelaySeconds(kind, shareId);
-  const delayedWaitSeconds = !payload && delaySeconds ? nextDelayedSportsAvailableIn(kind, shareId, eventId) : null;
-  return {
-    summary: payload?.summary || null,
-    skipped: !payload,
-    reason: !payload && delaySeconds ? "Waiting for spoiler delay" : undefined,
-    refreshSeconds: options.refreshSeconds,
-    pollAfterSeconds: delayedWaitSeconds || sportsPollAfterSeconds(options.refreshSeconds),
-    realtime: options.realtime,
-    realtimeStatus: options.realtimeStatus || null,
-    fetchedAt: payload?.fetchedAt || null,
-    spoilerDelaySeconds: delaySeconds,
-    delayedWaitSeconds,
-  };
-}
-
 function storedSportsSummaryResponse(kind, shareId, eventId, options = {}) {
   const delaySeconds = sportsSpoilerDelaySeconds(kind, shareId);
-  const payload = latestAvailableSportsPayload(kind, shareId, eventId, delaySeconds);
-  const delayedWaitSeconds = !payload && delaySeconds ? nextDelayedSportsAvailableIn(kind, shareId, eventId) : null;
+  let payload = latestAvailableSportsPayload(kind, shareId, eventId, delaySeconds);
+  const final = db.prepare("SELECT espn_final_summary, espn_final_fetched_at FROM static_share_events WHERE id = ? AND static_share_id = ?").get(eventId, shareId);
+  if (final?.espn_final_summary && delaySeconds === 0 && !sportsSummaryIsFinal(payload?.summary)) {
+    // Legacy finals may have been archived without a matching live snapshot.
+    payload = { summary: parseStoredJson(final.espn_final_summary), fetchedAt: final.espn_final_fetched_at };
+  }
+  const delayedWaitSeconds = delaySeconds ? nextDelayedSportsAvailableIn(kind, shareId, eventId) : null;
+  const refreshSeconds = options.realtime ? Math.max(5, payload?.refreshSeconds || 5) : sportsPollAfterSeconds(options.refreshSeconds);
   return {
     summary: payload?.summary || null,
     skipped: !payload,
-    reason: !payload && delaySeconds ? "Waiting for spoiler delay" : "No tracked sports snapshot yet",
-    refreshSeconds: options.refreshSeconds,
-    pollAfterSeconds: delayedWaitSeconds || sportsPollAfterSeconds(options.refreshSeconds),
+    reason: payload ? undefined : delaySeconds ? "Waiting for spoiler delay" : "No tracked sports snapshot yet",
+    refreshSeconds,
+    pollAfterSeconds: Math.min(delayedWaitSeconds || Infinity, payload ? refreshSeconds : 15),
     realtime: options.realtime,
     realtimeStatus: options.realtimeStatus || null,
     fetchedAt: payload?.fetchedAt || null,
     spoilerDelaySeconds: delaySeconds,
     delayedWaitSeconds,
-  };
-}
-
-function skippedSportsSummaryResponse(kind, shareId, refreshSeconds, reason) {
-  return {
-    summary: null,
-    skipped: true,
-    reason,
-    refreshSeconds,
-    pollAfterSeconds: sportsPollAfterSeconds(refreshSeconds),
-    realtime: false,
-    fetchedAt: null,
-    spoilerDelaySeconds: sportsSpoilerDelaySeconds(kind, shareId),
   };
 }
 
@@ -1312,7 +1202,7 @@ async function resolveScheduledStreamEntitlement(event, options = {}) {
       league: event.espn_league || "nfl",
       eventId: event.espn_event_id,
     });
-    storeFinalSportsSummary(event.id, result.summary, result.fetchedAt);
+    if (sportsSummaryIsFinal(result.summary)) recordTrackedSportsUpdate(event, result);
     if (sportsSummaryIsFinal(result.summary)) {
       const finalObservedAt = sportsFinalObservedAt(result.summary, event.espn_final_fetched_at || result.fetchedAt || now());
       return {
@@ -1801,7 +1691,6 @@ function publicBaseUrl() {
 }
 
 async function adminSafeStaticShare(share) {
-  queueStaticShareBackgroundWarm(share.id, "admin-share-load");
   const activeEvent = await findActiveStaticEvent(share.id, { allowNetwork: false });
   const streamKind = activeEvent ? inferStreamKind(activeEvent.stream_url) : null;
   const useFmp4 = config.transcodeMpegTs && streamKind === "mpegts";
@@ -1815,6 +1704,7 @@ async function adminSafeStaticShare(share) {
     icon_url: share.icon ? versionedImageUrl(`/api/static-shares/${share.id}/icon`, share.updated_at) : null,
     background_image_url: share.background_image ? versionedImageUrl(`/api/static-shares/${share.id}/background`, share.updated_at) : null,
     active_event_id: activeEvent?.id || null,
+    sports_event_id: currentStaticSportsEvent(share.id)?.id || null,
     channel_name: activeEvent?.channel_name || "Scheduled stream",
     starts_at: activeEvent?.starts_at || null,
     ends_at: activeEvent?.ends_at || null,
@@ -1928,19 +1818,17 @@ app.get("/api/admin/share/:ref/sports-summary", requireAuth, async (req, res) =>
     ? db
         .prepare("SELECT * FROM static_share_events WHERE static_share_id = ? AND id = ?")
         .get(resolved.share.id, req.query.event)
-    : await findActiveStaticEvent(resolved.share.id, { allowNetwork: false });
+    : currentStaticSportsEvent(resolved.share.id);
   if (!linkedEvent?.espn_event_id) {
     res.status(404).json({ error: "No ESPN game linked" });
     return;
   }
-  const refreshSeconds = espnSummaryRefreshSeconds(linkedEvent.espn_league || "nfl");
-  const fastcastFeed = ensureStaticSportsLiveFeed(linkedEvent, "admin");
-  queueStaticSportsSnapshotWarm(linkedEvent, "admin-summary");
-  const realtime = fastcastIsReady(fastcastFeed);
+  const feed = await refreshTrackedEvent(linkedEvent);
+  res.set("Cache-Control", "no-store");
   res.json(storedSportsSummaryResponse("static", resolved.share.id, linkedEvent.id, {
-    refreshSeconds,
-    realtime,
-    realtimeStatus: fastcastFeed?.status || null,
+    refreshSeconds: espnSummaryRefreshSeconds(linkedEvent.espn_league || "nfl"),
+    realtime: Boolean(feed),
+    realtimeStatus: feed?.status || null,
   }));
 });
 
@@ -2094,46 +1982,6 @@ function storeFinalSportsSummary(staticEventId, summary, fetchedAt) {
     staticEventId,
   );
   archiveStaticEventSnapshot(staticEventId);
-}
-
-async function finalizeCompletedStaticSportsEvents(shareId) {
-  const events = db
-    .prepare(
-      `
-      SELECT id, espn_league, espn_event_id, starts_at, ends_at
-      FROM static_share_events
-      WHERE static_share_id = ?
-        AND espn_event_id IS NOT NULL
-        AND espn_final_summary IS NULL
-        AND starts_at - ? <= ?
-        AND (
-          ends_at + ? < ?
-          OR starts_at >= ?
-        )
-      ORDER BY starts_at
-      LIMIT 20
-    `,
-    )
-    .all(
-      shareId,
-      config.streamGraceSeconds,
-      now(),
-      config.streamGraceSeconds,
-      now(),
-      now() - sportsEventOverrunLookupSeconds,
-    );
-
-  for (const event of events) {
-    try {
-      const result = await getEspnGameSummary({
-        league: event.espn_league || "nfl",
-        eventId: event.espn_event_id,
-      });
-      storeFinalSportsSummary(event.id, result.summary, result.fetchedAt);
-    } catch (error) {
-      console.warn(`ESPN finalization failed for static event ${event.id}: ${error.message}`);
-    }
-  }
 }
 
 function claimDelivery(key, shareId, eventId) {
@@ -2293,9 +2141,8 @@ async function runDiscordWebhookTick() {
       const league = event.espn_league || "nfl";
       const interval = config.discordWebhookRefreshSecondsByLeague?.[league] || 180;
       if (Number(event.discord_last_checked_at || 0) && current - Number(event.discord_last_checked_at) < interval) continue;
-      ensureStaticSportsLiveFeed(event, "discord");
       const result = await getEspnGameSummary({ league, eventId: event.espn_event_id });
-      storeFinalSportsSummary(event.id, result.summary, result.fetchedAt);
+      if (sportsSummaryIsFinal(result.summary)) recordTrackedSportsUpdate(event, result);
 
       const previousPeriod = Number(event.discord_last_period || 0);
       const currentPeriod = Number(result.summary?.period || 0);
@@ -2349,11 +2196,12 @@ function loadPastGames(shareId, options = {}) {
       SELECT *
       FROM static_share_past_games
       WHERE static_share_id = ?
+        AND (? IS NULL OR archived_at <= ?)
       ORDER BY starts_at DESC
       LIMIT 50
     `,
     )
-    .all(shareId)
+    .all(shareId, options.visibleBefore ?? null, options.visibleBefore ?? null)
     .map((game) => ({
       ...game,
       icon_url: game.icon ? `/api/static-shares/${shareId}/past-games/${game.id}/image` : null,
@@ -2431,7 +2279,8 @@ function publicStaticEvents(share) {
 }
 
 function publicPastGames(share) {
-  return loadPastGames(share.id).map((game) => ({
+  const delay = cleanDelaySeconds(share.spoiler_delay_seconds);
+  return loadPastGames(share.id, { visibleBefore: delay ? now() - delay : null }).map((game) => ({
     ...game,
     icon_url: game.icon ? `/api/public/static-past-game-image/${encodeURIComponent(share.slug)}/${game.id}` : null,
   }));
@@ -2444,7 +2293,6 @@ app.get("/api/static-shares/:id", requireAuth, async (req, res) => {
     res.status(404).json({ error: "not found" });
     return;
   }
-  queueStaticShareBackgroundWarm(share.id, "static-share-admin-load");
   const { password_hash: _passwordHash, ...payload } = share;
   payload.has_password = Boolean(share.password_hash);
   payload.url = `${config.publicBaseUrl.replace(/\/$/, "") || ""}/s/${share.slug}`;
@@ -2615,7 +2463,6 @@ app.post("/api/static-shares/:id/events", requireAuth, (req, res) => {
   db.prepare("UPDATE static_shares SET updated_at = ? WHERE id = ?").run(now(), share.id);
   const addedEvent = loadStaticEvents(share.id).find((event) => event.id === result.lastInsertRowid);
   if (addedEvent?.espn_event_id) {
-    ensureStaticSportsLiveFeed(addedEvent, "schedule-add");
     runSportsTrackerTick();
   }
   res.json({ event: addedEvent });
@@ -2737,9 +2584,6 @@ app.get("/api/public/share/:slug", async (req, res) => {
   const staticShare = db.prepare("SELECT * FROM static_shares WHERE slug = ?").get(req.params.slug);
   if (staticShare) {
     const locked = !staticShareIsUnlocked(req, staticShare);
-    if (!locked) {
-      queueStaticShareBackgroundWarm(staticShare.id, "public-share-load");
-    }
     const cachedActiveEvent = locked ? null : await findActiveStaticEvent(staticShare.id, { allowNetwork: false });
     const activeEvent = cachedActiveEvent || (locked ? null : await findActiveStaticEvent(staticShare.id));
     const events = publicStaticEvents(staticShare);
@@ -2766,6 +2610,7 @@ app.get("/api/public/share/:slug", async (req, res) => {
       : null;
     payload.server_now = now();
     payload.active_event_id = activeEvent?.id || null;
+    payload.sports_event_id = locked ? null : currentStaticSportsEvent(staticShare.id)?.id || null;
     payload.channel_name = activeEvent?.channel_name || events.find((event) => event.ends_at >= now())?.channel_name || "Scheduled stream";
     payload.starts_at = activeEvent?.starts_at || events[0]?.starts_at || null;
     payload.ends_at = activeEvent?.ends_at || events.at(-1)?.ends_at || null;
@@ -2937,32 +2782,17 @@ app.get("/api/public/share/:slug/sports-summary", async (req, res) => {
     ? db
         .prepare("SELECT * FROM static_share_events WHERE static_share_id = ? AND id = ?")
         .get(share.id, req.query.event)
-    : await findActiveStaticEvent(share.id, { allowNetwork: false });
+    : currentStaticSportsEvent(share.id);
   if (!linkedEvent?.espn_event_id) {
     res.status(404).json({ error: "No ESPN game linked" });
     return;
   }
-  const refreshSeconds = espnSummaryRefreshSeconds(linkedEvent.espn_league || "nfl");
-  const stored = storedSportsSummaryResponse("static", share.id, linkedEvent.id, {
-    refreshSeconds,
-    realtime: false,
-    realtimeStatus: null,
-  });
-  if (actualStreamingCount("static", share.id) <= 0 && !stored.summary) {
-    res.json(skippedSportsSummaryResponse("static", share.id, refreshSeconds, "No active stream viewers"));
-    return;
-  }
-  if (actualStreamingCount("static", share.id) <= 0) {
-    res.json(stored);
-    return;
-  }
-  const fastcastFeed = ensureStaticSportsLiveFeed(linkedEvent, "public");
-  queueStaticSportsSnapshotWarm(linkedEvent, "public-summary");
-  const realtime = fastcastIsReady(fastcastFeed);
+  const feed = await refreshTrackedEvent(linkedEvent);
+  res.set("Cache-Control", "no-store");
   res.json(storedSportsSummaryResponse("static", share.id, linkedEvent.id, {
-    refreshSeconds,
-    realtime,
-    realtimeStatus: fastcastFeed?.status || null,
+    refreshSeconds: espnSummaryRefreshSeconds(linkedEvent.espn_league || "nfl"),
+    realtime: Boolean(feed),
+    realtimeStatus: feed?.status || null,
   }));
 });
 
@@ -3184,7 +3014,6 @@ function handleShareSocket(ws, req, slug) {
   ws.viewerToken = null;
   ws.streamActive = false;
   ws.lastStreamStateAt = 0;
-  ws.lastSportsPushAt = 0;
 
   const heartbeat = setInterval(() => {
     if (!ws.viewerToken) return;
@@ -3197,11 +3026,6 @@ function handleShareSocket(ws, req, slug) {
     if (ws.streamActive) {
       const streamState = updateViewerStreamState(ws.viewerToken, true);
       if (!streamState.granted) ws.streamActive = false;
-      const shouldPushSports = ws.streamActive && (!ws.lastSportsPushAt || now() - ws.lastSportsPushAt >= sportsPushHeartbeatSeconds);
-      if (shouldPushSports) {
-        ws.lastSportsPushAt = now();
-        ensureSportsPushForSocket(ws, ws.sportsEventId, adminUser ? "admin-heartbeat" : "viewer-heartbeat", { sendSnapshot: false });
-      }
     }
     if (promoteWaitlist(kind, shareId)) broadcastShareState(kind, shareId);
     if (presence.touched) broadcastShareState(kind, shareId);
@@ -3225,9 +3049,7 @@ function handleShareSocket(ws, req, slug) {
       const username = cleanViewerName(payload.username);
       const viewer = upsertViewer(kind, shareId, token, username);
       ws.viewerToken = token;
-      ws.sportsEventId = Number(payload.sportsEventId || 0) || null;
       sendJson(ws, { type: "hello", token, viewer: viewerPublicRow(viewer) });
-      if (adminUser) ensureSportsPushForSocket(ws, ws.sportsEventId, "admin-socket");
       broadcastShareState(kind, shareId);
       return;
     }
@@ -3274,7 +3096,6 @@ function handleShareSocket(ws, req, slug) {
       if (!ws.viewerToken) return;
       const current = now();
       const nextActive = Boolean(payload.active);
-      ws.sportsEventId = Number(payload.sportsEventId || 0) || ws.sportsEventId || null;
       if (ws.streamActive === nextActive && current - Number(ws.lastStreamStateAt || 0) < streamHeartbeatSeconds) {
         return;
       }
@@ -3288,10 +3109,6 @@ function handleShareSocket(ws, req, slug) {
       }
       if (ws.streamActive && !streamState.granted) ws.streamActive = false;
       if (!ws.streamActive) promoteWaitlist(kind, shareId);
-      if (ws.streamActive) {
-        ws.lastSportsPushAt = current;
-        ensureSportsPushForSocket(ws, ws.sportsEventId, adminUser ? "admin-stream" : "viewer-stream");
-      }
       if (streamState.changed) broadcastShareState(kind, shareId);
     }
   });
@@ -3338,7 +3155,6 @@ function handleAdminSocket(ws, req) {
       ws.shareId = shareId;
       sendJson(ws, { type: "presence", shareKind: shareKindColumn(kind), shareId, viewers: loadViewers(kind, shareId) });
       sendJson(ws, { type: "chatHistory", shareKind: shareKindColumn(kind), shareId, messages: loadRecentChat(kind, shareId) });
-      ensureSportsPushForSocket(ws, Number(payload.sportsEventId || 0), "admin-subscribe");
     }
     if (payload.type === "kick") {
       const kind = payload.shareKind === "static" ? "static" : "temporary";
@@ -3367,8 +3183,8 @@ if (config.nodeEnv === "production") {
 initDb();
 setImmediate(() => {
   refreshSources()
-    .catch((error) => console.error(`Initial guide refresh failed: ${error.message}`))
-    .then(() => runSportsTrackerTick());
+    .catch((error) => console.error(`Initial guide refresh failed: ${error.message}`));
+  runSportsTrackerTick();
 });
 
 setInterval(async () => {
@@ -3381,8 +3197,9 @@ setInterval(async () => {
       console.error(`Guide refresh failed: ${error.message}`);
     }
   }
-  runSportsTrackerTick();
 }, 60000);
+
+setInterval(runSportsTrackerTick, 15000);
 
 let discordWebhookTickRunning = false;
 setInterval(async () => {

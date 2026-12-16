@@ -1456,18 +1456,10 @@ h2 {
   gap: 8px;
 }
 
-.viewerNameOverlay {
-  position: fixed;
-  z-index: 80;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  padding: 20px;
-  background: rgba(5, 7, 10, 0.72);
-}
+.shareChat:has(.viewerNameModal) { height: auto; }
 
 .viewerNameModal {
-  width: min(380px, 100%);
+  width: 100%;
   display: grid;
   gap: 12px;
   padding: 20px;
@@ -4109,3 +4101,39 @@ h2 {
 .linkedSportsGame small { color: var(--muted); }
 .linkedSportsGame button { justify-self: start; }
 @media (max-width: 450px) { .shareDestination { grid-template-columns: 1fr; } }
+
+.adminWorkspace {
+  width: min(1120px, 100%);
+  margin-inline: auto;
+  padding: 24px 22px 40px;
+  display: grid;
+  gap: 18px;
+}
+
+.adminWorkspaceNav, .adminDirectoryHeader, .adminDirectoryTools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.adminWorkspaceNav { flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.adminWorkspaceNav button { border: 0; border-radius: 0; border-bottom: 2px solid transparent; background: transparent; }
+.adminWorkspaceNav button[aria-current="page"] { border-bottom-color: var(--accent); color: var(--accent); }
+.adminWorkspaceNav small { margin-left: 8px; color: var(--muted); }
+.adminDirectory { display: grid; gap: 16px; }
+.adminDirectoryHeader { justify-content: space-between; }
+.adminDirectoryHeader h2 { font-size: 24px; }
+.adminDirectoryHeader p { margin-top: 4px; color: var(--muted); }
+.adminDirectoryTools input { flex: 1; min-width: 0; }
+.adminDirectoryList { display: grid; gap: 8px; }
+.adminDirectoryList .adminShareMeta { display: grid; gap: 4px; }
+.adminDirectoryList .adminShareMeta a { width: fit-content; margin: 0; }
+.adminDirectoryList .adminShareActions { flex-wrap: wrap; }
+.adminNotice { padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; }
+
+@media (max-width: 600px) {
+  .adminWorkspace { padding: 16px 12px 32px; }
+  .adminDirectoryHeader { align-items: flex-start; flex-wrap: wrap; }
+  .adminDirectoryList .adminShareRow { grid-template-columns: 1fr; gap: 10px; }
+  .adminDirectoryList .adminShareActions { justify-content: flex-start; }
+}

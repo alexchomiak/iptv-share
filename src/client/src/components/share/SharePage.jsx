@@ -1,10 +1,10 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { eventEnd, eventStart, formatDateTime } from "../../lib/time.js";
 import { browserPlaybackUrl } from "../../lib/playbackUrls.js";
-import { newestSportsSummary } from "../../lib/liveState.js";
 import StaticCountdown from "./Countdown.jsx";
 import ShareChat from "./ShareChat.jsx";
 import LoadingSpinner from "../LoadingSpinner.jsx";
+import useSportsSummary from "./useSportsSummary.js";
 
 const Player = lazy(() => import("./Player.jsx"));
 const SportsPanel = lazy(() => import("./SportsPanel.jsx"));
@@ -14,56 +14,24 @@ function SharePage({ slug }) {
   const [share, setShare] = useState(null);
   const [pastGames, setPastGames] = useState([]);
   const [message, setMessage] = useState("");
-  const [sportsSummary, setSportsSummary] = useState(null);
-  const [sportsMessage, setSportsMessage] = useState("");
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [viewerToken, setViewerToken] = useState("");
   const [slotStatus, setSlotStatus] = useState(null);
   const [playerAttempt, setPlayerAttempt] = useState(0);
   const [streamActive, setStreamActive] = useState(false);
-  const [viewers, setViewers] = useState([]);
-  const activeEventIdRef = useRef(null);
   const handleViewerToken = useCallback((token) => setViewerToken(token), []);
-  const handlePresence = useCallback((nextViewers) => setViewers(nextViewers), []);
   const handleSlotStatus = useCallback((status) => {
     setSlotStatus(status);
     if (status?.status === "ready") setPlayerAttempt((current) => current + 1);
   }, []);
-  const hasActiveStreamViewer = streamActive || viewers.some((viewer) => viewer.streaming);
   const browserStreamUrl = useMemo(() => browserPlaybackUrl(share?.stream_url, window.location.origin), [share?.stream_url]);
   const browserHlsUrl = useMemo(() => browserPlaybackUrl(share?.hls_url, window.location.origin), [share?.hls_url]);
 
-  function sportsPollDelaySeconds(payload) {
-    if (Number(payload.pollAfterSeconds) > 0) return Number(payload.pollAfterSeconds);
-    const refreshSeconds = Math.max(5, Number(payload.refreshSeconds || 60));
-    if (!payload.realtime) return Math.max(30, refreshSeconds);
-    return 300;
-  }
-
-  function sportsSummaryIsFinal(summary) {
-    return Boolean(summary?.completed)
-      || String(summary?.state || "").toLowerCase() === "post"
-      || String(summary?.status || "").toLowerCase().includes("final")
-      || String(summary?.statusDetail || "").toLowerCase().includes("final");
-  }
-
-  const handleSportsUpdate = useCallback((payload) => {
-    if (!payload?.summary || !payload.eventId || payload.eventId !== activeEventIdRef.current) return;
-    setSportsSummary((current) => newestSportsSummary(current, {
-      ...payload.summary,
-      refreshSeconds: payload.refreshSeconds,
-      realtime: true,
-      realtimeStatus: payload.source || "fastcast",
-      fetchedAt: payload.fetchedAt,
-      spoilerDelaySeconds: payload.spoilerDelaySeconds,
-    }));
-    setSportsMessage("");
-    if (sportsSummaryIsFinal(payload.summary)) loadShare();
-  }, []);
-
-  useEffect(() => {
-    activeEventIdRef.current = share?.active_event_id || null;
-  }, [share?.active_event_id]);
+  const sportsEventId = share?.sports_event_id;
+  const { sportsSummary, sportsMessage, acceptUpdate } = useSportsSummary(
+    sportsEventId && !share.locked ? `/api/public/share/${encodeURIComponent(slug)}/sports-summary?event=${sportsEventId}` : null,
+    sportsEventId,
+  );
 
   async function loadShare() {
     const response = await fetch(`/api/public/share/${encodeURIComponent(slug)}`);
@@ -86,13 +54,16 @@ function SharePage({ slug }) {
   useEffect(() => {
     if (!share?.past_games_url || share.locked) return undefined;
     let cancelled = false;
+    let timer;
     const loadPastGames = async () => {
       try {
         const response = await fetch(share.past_games_url);
         const payload = await response.json();
         if (!cancelled && response.ok) setPastGames(payload.pastGames || []);
       } catch {
-        if (!cancelled) setPastGames([]);
+        // Keep previously loaded games during a transient failure.
+      } finally {
+        if (!cancelled) timer = setTimeout(loadPastGames, 60000);
       }
     };
     const idleCallback = window.requestIdleCallback || ((callback) => window.setTimeout(callback, 1200));
@@ -101,6 +72,7 @@ function SharePage({ slug }) {
     return () => {
       cancelled = true;
       cancelIdleCallback(handle);
+      clearTimeout(timer);
     };
   }, [share?.past_games_url, share?.locked]);
 
@@ -108,11 +80,6 @@ function SharePage({ slug }) {
     const timer = setInterval(() => setClockNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-
-  useEffect(() => {
-    setSportsSummary(null);
-    setSportsMessage("");
-  }, [slug, share?.active_event_id]);
 
   useEffect(() => {
     if (!share || share.locked) return undefined;
@@ -130,7 +97,7 @@ function SharePage({ slug }) {
       : current + 60;
     const reloadAt = share.stream_url && share.mode === "programs"
       ? programReloadAt
-      : share.stream_url && activeEvent?.espn
+      : (share.sports_event_id || (share.stream_url && activeEvent?.espn))
       ? current + 60
       : share.stream_url
         ? (eventEnd(liveEvent || share) + 305)
@@ -143,60 +110,6 @@ function SharePage({ slug }) {
     const timer = setTimeout(loadShare, Math.max(1000, (reloadAt - current) * 1000 + 1000));
     return () => clearTimeout(timer);
   }, [share, slug]);
-
-  useEffect(() => {
-    if (!share || share.locked || share.kind !== "static" || !share.active_event_id) {
-      return undefined;
-    }
-    if (!hasActiveStreamViewer) {
-      setSportsMessage("");
-      return undefined;
-    }
-    const active = (share.events || []).find((event) => event.id === share.active_event_id);
-    if (!active?.espn?.id) {
-      return undefined;
-    }
-    let cancelled = false;
-    let timer = null;
-    async function loadSportsSummary() {
-      const response = await fetch(`/api/public/share/${encodeURIComponent(slug)}/sports-summary?event=${active.id}`);
-      const payload = await response.json();
-      if (cancelled) return;
-      if (response.ok) {
-        if (payload.skipped || !payload.summary) {
-          if (payload.reason === "Waiting for spoiler delay") {
-            const seconds = Number(payload.delayedWaitSeconds || payload.spoilerDelaySeconds || 0);
-            setSportsMessage(`Live stats are delayed ${payload.spoilerDelaySeconds || seconds} seconds to avoid spoilers${seconds ? ` · first snapshot in ${seconds}s` : ""}.`);
-          } else {
-            setSportsMessage("");
-          }
-        } else {
-          setSportsSummary((current) => newestSportsSummary(current, {
-            ...payload.summary,
-            refreshSeconds: payload.refreshSeconds,
-            realtime: payload.realtime,
-            realtimeStatus: payload.realtimeStatus,
-            fetchedAt: payload.fetchedAt,
-            spoilerDelaySeconds: payload.spoilerDelaySeconds,
-          }));
-          setSportsMessage("");
-          if (sportsSummaryIsFinal(payload.summary)) loadShare();
-        }
-        timer = setTimeout(
-          loadSportsSummary,
-          sportsPollDelaySeconds(payload) * 1000,
-        );
-      } else {
-        setSportsMessage(payload.error || "Live sports data unavailable.");
-        timer = setTimeout(loadSportsSummary, 60000);
-      }
-    }
-    loadSportsSummary();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [share, slug, hasActiveStreamViewer]);
 
   async function unlock(event) {
     event.preventDefault();
@@ -293,10 +206,8 @@ function SharePage({ slug }) {
             locked={share.locked}
             onViewerToken={handleViewerToken}
             onSlotStatus={handleSlotStatus}
-            onPresence={handlePresence}
-            onSportsUpdate={handleSportsUpdate}
+            onSportsUpdate={acceptUpdate}
             streamActive={streamActive}
-            sportsEventId={share.active_event_id}
           />
         </section>
       )}
